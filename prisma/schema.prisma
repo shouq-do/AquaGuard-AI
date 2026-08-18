@@ -1,0 +1,322 @@
+// prisma/schema.prisma
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+enum Role {
+  OWNER
+  MEMBER
+}
+
+enum DataClassification {
+  MEASURED      // Calculated from confirmed meter readings
+  ESTIMATED     // Calculated from activity duration and flow rate
+  AI_INFERRED   // Generated from AI analysis or pattern interpretation
+}
+
+enum ActivityCategory {
+  SHOWER
+  SINK
+  TOILET
+  WASHING_MACHINE
+  DISHWASHER
+  CLEANING
+  IRRIGATION
+  OTHER
+}
+
+enum Severity {
+  INFO
+  WARNING
+  CRITICAL
+}
+
+enum InsightType {
+  USAGE_PATTERN
+  LEAK_WARNING
+  CONSERVATION_TIP
+  BENCHMARK_COMPARISON
+}
+
+enum NotificationType {
+  ANOMALY_ALERT
+  WEEKLY_SUMMARY
+  METER_REMINDER
+  SYSTEM
+}
+
+// 1. users
+model User {
+  id             String          @id @default(cuid())
+  email          String          @unique
+  name           String
+  passwordHash   String?
+  avatarUri      String?
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+  households     HouseholdUser[]
+  notifications  Notification[]
+
+  @@map("users")
+}
+
+// 2. households
+model Household {
+  id                 String               @id @default(cuid())
+  name               String               // e.g., "Al-Riyadh Villa"
+  occupantsCount     Int                  @default(4)
+  tariffRatePerM3    Float?               // Municipal water rate per m³
+  currency           String               @default("SAR")
+  createdAt          DateTime             @default(now())
+  updatedAt          DateTime             @updatedAt
+  users              HouseholdUser[]
+  meters             WaterMeter[]
+  activities         Activity[]
+  activitySessions   ActivitySession[]
+  consumptionRecords ConsumptionRecord[]
+  insights           Insight[]
+  recommendations    Recommendation[]
+  notifications      Notification[]
+  waterFingerprints  WaterFingerprintRecord[]
+  anomalies          AnomalyRecord[]
+  tariffConfigs      TariffConfigRecord[]
+  benchmarkConfigs   BenchmarkConfigRecord[]
+
+  @@map("households")
+}
+
+// 3. household_users
+model HouseholdUser {
+  householdId String
+  userId      String
+  role        Role      @default(MEMBER)
+  joinedAt    DateTime  @default(now())
+  household   Household @relation(fields: [householdId], references: [id], onDelete: Cascade)
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([householdId, userId])
+  @@map("household_users")
+}
+
+// 4. meters
+model WaterMeter {
+  id              String         @id @default(cuid())
+  householdId     String
+  serialNumber    String?
+  unit            String         @default("CUBIC_METERS")
+  digitsBeforeDec Int            @default(5)
+  digitsAfterDec  Int            @default(3)
+  createdAt       DateTime       @default(now())
+  updatedAt       DateTime       @updatedAt
+  household       Household      @relation(fields: [householdId], references: [id], onDelete: Cascade)
+  readings        MeterReading[]
+
+  @@map("meters")
+}
+
+// 5. meter_readings
+model MeterReading {
+  id                  String       @id @default(cuid())
+  meterId             String
+  privateImageKey     String?      // Key in private storage bucket
+  aiDetectedValue     Float?       // AI-inferred candidate reading
+  aiConfidence        Float?       // 0.0 to 1.0 confidence score
+  aiRawResponseJson   Json?        // Audit log of raw AI analysis
+  confirmedValue      Float        // Ground-truth confirmed value in m³
+  readAt              DateTime     // Timestamp of physical reading
+  isConfirmed         Boolean      @default(true)
+  notes               String?
+  createdAt           DateTime     @default(now())
+  updatedAt           DateTime     @updatedAt
+  meter               WaterMeter   @relation(fields: [meterId], references: [id], onDelete: Cascade)
+
+  @@index([meterId, readAt])
+  @@map("meter_readings")
+}
+
+// 6. activities
+model Activity {
+  id                 String             @id @default(cuid())
+  householdId        String
+  category           ActivityCategory
+  name               String             // e.g., "Master Bath Shower"
+  defaultFlowRateLpm Float              // Calibrated Liters per minute / per cycle
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+  household          Household          @relation(fields: [householdId], references: [id], onDelete: Cascade)
+  sessions           ActivitySession[]
+
+  @@map("activities")
+}
+
+// 7. activity_sessions
+model ActivitySession {
+  id              String           @id @default(cuid())
+  householdId     String
+  activityId      String?
+  category        ActivityCategory
+  durationSeconds Int?             // Duration in seconds
+  eventCount      Int?             // E.g., number of flushes/cycles
+  flowRateLpm     Float            // Flow rate applied
+  calculatedLiters Float           // Deterministic estimated volume = (duration/60)*flowRate
+  privateImageKey String?          // Optional photo proof of fixture/activity
+  startedAt       DateTime
+  endedAt         DateTime
+  createdAt       DateTime         @default(now())
+  updatedAt       DateTime         @updatedAt
+  household       Household        @relation(fields: [householdId], references: [id], onDelete: Cascade)
+  activity        Activity?        @relation(fields: [activityId], references: [id], onDelete: SetNull)
+
+  @@index([householdId, startedAt])
+  @@map("activity_sessions")
+}
+
+// 8. consumption_records
+model ConsumptionRecord {
+  id             String             @id @default(cuid())
+  householdId    String
+  classification DataClassification // MEASURED, ESTIMATED, or AI_INFERRED
+  volumeLiters   Float
+  startTime      DateTime
+  endTime        DateTime
+  category       ActivityCategory?  // Optional category tag
+  sourceId       String?            // References MeterReading ID or ActivitySession ID
+  createdAt      DateTime           @default(now())
+  updatedAt      DateTime           @updatedAt
+  household      Household          @relation(fields: [householdId], references: [id], onDelete: Cascade)
+
+  @@index([householdId, classification, startTime, endTime])
+  @@map("consumption_records")
+}
+
+// 9. insights
+model Insight {
+  id             String             @id @default(cuid())
+  householdId    String
+  type           InsightType
+  classification DataClassification @default(AI_INFERRED)
+  title          String
+  description    String
+  metadataJson   Json?              // Analytical metadata
+  createdAt      DateTime           @default(now())
+  household      Household          @relation(fields: [householdId], references: [id], onDelete: Cascade)
+
+  @@index([householdId, createdAt])
+  @@map("insights")
+}
+
+// 10. recommendations
+model Recommendation {
+  id                    String    @id @default(cuid())
+  householdId           String
+  title                 String
+  actionableSteps       String[]
+  potentialSavingsLiters Float?
+  isDismissed           Boolean   @default(false)
+  isApplied             Boolean   @default(false)
+  createdAt             DateTime  @default(now())
+  updatedAt             DateTime  @updatedAt
+  household             Household @relation(fields: [householdId], references: [id], onDelete: Cascade)
+
+  @@map("recommendations")
+}
+
+// 11. notifications
+model Notification {
+  id           String           @id @default(cuid())
+  userId       String
+  householdId  String
+  type         NotificationType
+  severity     Severity         @default(INFO)
+  title        String
+  message      String
+  isRead       Boolean          @default(false)
+  metadataJson Json?
+  createdAt    DateTime         @default(now())
+  user         User             @relation(fields: [userId], references: [id], onDelete: Cascade)
+  household    Household        @relation(fields: [householdId], references: [id], onDelete: Cascade)
+
+  @@index([userId, isRead])
+  @@map("notifications")
+}
+
+// 12. water_fingerprints
+model WaterFingerprintRecord {
+  id                       String    @id @default(cuid())
+  householdId              String
+  status                   String    @default("LEARNING") // LEARNING or ESTABLISHED
+  typicalDailyLiters       Float     @default(0)
+  baselineNightFlowRateLph Float     @default(0)
+  hourlyProfileJson        Json?
+  categoryBreakdownJson    Json?
+  dataConfidenceScore      Float     @default(0)
+  createdAt                DateTime  @default(now())
+  updatedAt                DateTime  @updatedAt
+  household                Household @relation(fields: [householdId], references: [id], onDelete: Cascade)
+
+  @@map("water_fingerprints")
+}
+
+// 13. anomaly_records
+model AnomalyRecord {
+  id              String             @id @default(cuid())
+  householdId     String
+  type            String             // HOURLY_SPIKE, DAILY_SPIKE, ELEVATED_NIGHT_BASELINE, etc.
+  severity        Severity           @default(INFO)
+  observedValue   Float
+  expectedMin     Float
+  expectedMax     Float
+  deviationLiters Float
+  explanation     String
+  classification  DataClassification @default(MEASURED)
+  createdAt       DateTime           @default(now())
+  household       Household          @relation(fields: [householdId], references: [id], onDelete: Cascade)
+
+  @@index([householdId, createdAt])
+  @@map("anomaly_records")
+}
+
+// 14. tariff_configs
+model TariffConfigRecord {
+  id               String     @id @default(cuid())
+  householdId      String?
+  name             String
+  currency         String     @default("SAR")
+  effectiveDate    DateTime   @default(now())
+  sourceTitle      String?
+  sourceUrl        String?
+  isDemo           Boolean    @default(true)
+  fixedServiceFee  Float      @default(0)
+  tiersJson        Json
+  createdAt        DateTime   @default(now())
+  updatedAt        DateTime   @updatedAt
+  household        Household? @relation(fields: [householdId], references: [id], onDelete: Cascade)
+
+  @@map("tariff_configs")
+}
+
+// 15. benchmark_configs
+model BenchmarkConfigRecord {
+  id                       String     @id @default(cuid())
+  householdId              String?
+  geographicScope          String
+  occupantScope            String
+  targetLitersPerPersonDay Float
+  effectiveYear            Int        @default(2026)
+  sourceTitle              String?
+  sourceUrl                String?
+  isDemo                   Boolean    @default(true)
+  createdAt                DateTime   @default(now())
+  updatedAt                DateTime   @updatedAt
+  household                Household? @relation(fields: [householdId], references: [id], onDelete: Cascade)
+
+  @@map("benchmark_configs")
+}
+
+
